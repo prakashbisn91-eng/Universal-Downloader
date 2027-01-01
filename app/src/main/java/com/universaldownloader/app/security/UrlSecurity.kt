@@ -3,6 +3,7 @@ package com.universaldownloader.app.security
 import com.universaldownloader.app.model.FileCategory
 import java.net.InetAddress
 import java.net.URI
+import java.net.URLDecoder
 import java.util.Locale
 
 data class UrlValidationResult(
@@ -13,6 +14,9 @@ data class UrlValidationResult(
 
 object UrlSecurity {
 
+    const val BROWSER_USER_AGENT =
+        "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Mobile Safari/537.36"
+
     private val VIDEO_EXT = setOf("mp4", "webm", "mov", "mkv", "avi", "m4v", "3gp")
     private val AUDIO_EXT = setOf("mp3", "m4a", "wav", "ogg", "flac", "aac", "opus")
     private val IMAGE_EXT = setOf("jpg", "jpeg", "png", "webp", "gif", "bmp")
@@ -20,8 +24,75 @@ object UrlSecurity {
     private val DOC_EXT = setOf("doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "csv", "md", "rtf", "epub")
     private val ARCHIVE_EXT = setOf("zip", "rar", "7z", "tar", "gz", "bz2")
 
+    /**
+     * Unwraps Google Search redirect URLs (google.com/url?url=...), converts public
+     * Google Drive share links (/file/d/<ID>/view -> uc?export=download&id=<ID>),
+     * and converts Dropbox dl=0 links to direct download links.
+     */
+    fun normalizeSmartUrl(raw: String): String {
+        var url = raw.trim()
+        if (url.isEmpty()) return url
+
+        // 1. Unwrap Google Search redirect links: https://www.google.com/url?...&url=...
+        if (url.contains("google.", ignoreCase = true) && url.contains("/url?", ignoreCase = true)) {
+            val extracted = extractQueryParam(url, "url") ?: extractQueryParam(url, "q")
+            if (!extracted.isNullOrBlank() && (extracted.startsWith("http://", true) || extracted.startsWith("https://", true))) {
+                url = extracted
+            }
+        }
+
+        // 2. Convert public Google Drive file links to direct download links
+        val driveFileMatch = Regex("""https?://drive\.google\.com/file/d/([A-Za-z0-9_-]+)""", RegexOption.IGNORE_CASE).find(url)
+        if (driveFileMatch != null) {
+            val fileId = driveFileMatch.groupValues[1]
+            return "https://drive.google.com/uc?export=download&id=$fileId"
+        }
+        if (url.contains("drive.google.com/open", ignoreCase = true)) {
+            val id = extractQueryParam(url, "id")
+            if (!id.isNullOrBlank()) {
+                return "https://drive.google.com/uc?export=download&id=$id"
+            }
+        }
+
+        // 3. Convert Google Docs / Slides / Sheets public links to PDF export
+        val docsMatch = Regex("""https?://docs\.google\.com/(document|spreadsheets|presentation)/d/([A-Za-z0-9_-]+)""", RegexOption.IGNORE_CASE).find(url)
+        if (docsMatch != null) {
+            val docType = docsMatch.groupValues[1].lowercase(Locale.US)
+            val docId = docsMatch.groupValues[2]
+            return "https://docs.google.com/$docType/d/$docId/export?format=pdf"
+        }
+
+        // 4. Convert Dropbox share links (dl=0 -> dl=1)
+        if (url.contains("dropbox.com/", ignoreCase = true)) {
+            url = if (url.contains("dl=0")) url.replace("dl=0", "dl=1")
+            else if (!url.contains("dl=1")) {
+                val sep = if (url.contains("?")) "&" else "?"
+                "$url${sep}dl=1"
+            } else url
+        }
+
+        return url
+    }
+
+    private fun extractQueryParam(url: String, key: String): String? {
+        val query = url.substringAfter("?", "").substringBefore("#")
+        if (query.isEmpty()) return null
+        for (pair in query.split("&")) {
+            val eqIdx = pair.indexOf("=")
+            if (eqIdx > 0) {
+                val k = pair.substring(0, eqIdx)
+                if (k.equals(key, ignoreCase = true)) {
+                    val v = pair.substring(eqIdx + 1)
+                    return runCatching { URLDecoder.decode(v, "UTF-8") }.getOrDefault(v)
+                }
+            }
+        }
+        return null
+    }
+
     fun validateUrl(raw: String, resolveDns: Boolean = false): UrlValidationResult {
-        val trimmed = raw.trim()
+        val unwrapped = normalizeSmartUrl(raw)
+        val trimmed = unwrapped.trim()
         if (trimmed.isEmpty()) {
             return UrlValidationResult(false, errorReason = "Please paste a valid HTTP or HTTPS download link.")
         }
@@ -152,7 +223,7 @@ object UrlSecurity {
             ext in AUDIO_EXT || mime.startsWith("audio/") -> FileCategory.AUDIO
             ext in IMAGE_EXT || mime.startsWith("image/") -> FileCategory.IMAGE
             ext in ARCHIVE_EXT || mime.contains("zip") || mime.contains("rar") || mime.contains("7z") || mime.contains("tar") || mime.contains("gzip") -> FileCategory.ARCHIVE
-            ext in DOC_EXT || mime.startsWith("text/") || mime.contains("word") || mime.contains("excel") || mime.contains("spreadsheet") || mime.contains("presentation") || mime.contains("powerpoint") -> FileCategory.DOCUMENT
+            ext in DOC_EXT || mime.startsWith("text/plain") || mime.contains("word") || mime.contains("excel") || mime.contains("spreadsheet") || mime.contains("presentation") || mime.contains("powerpoint") -> FileCategory.DOCUMENT
             else -> FileCategory.OTHER
         }
     }

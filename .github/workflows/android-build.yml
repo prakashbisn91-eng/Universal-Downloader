@@ -37,5 +37,5 @@ jobs:
       - name: Upload Universal Downloader Debug APK
         uses: actions/upload-artifact@v4
         with:
-          name: Universal-Downloader-v1.0.1-Debug-APK
+          name: Universal-Downloader-v1.1.0-Debug-APK
           path: app/build/outputs/apk/debug/app-debug.apk

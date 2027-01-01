@@ -34,6 +34,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -210,9 +211,15 @@ fun HomeScreen(viewModel: MainViewModel) {
                                 if (current != null && current.isAvailable) {
                                     viewModel.startDownloadFromAnalyzed(current)
                                 } else {
-                                    viewModel.quickDownloadUrl(urlInput)
+                                    val smart = UrlSecurity.normalizeSmartUrl(urlInput)
+                                    if (UrlSecurity.isDirectDownloadableUrl(smart) || smart.contains("drive.google.com/uc", true) || smart.contains("export?format=pdf", true)) {
+                                        viewModel.quickDownloadUrl(smart)
+                                    } else {
+                                        viewModel.analyzeCurrentUrl()
+                                    }
                                 }
                             },
+                            enabled = !isAnalyzing,
                             modifier = Modifier.weight(1f),
                             shape = RoundedCornerShape(12.dp),
                             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp)
@@ -226,18 +233,19 @@ fun HomeScreen(viewModel: MainViewModel) {
             }
         }
 
-        // Link Analyzer Result Card
+        // Link Analyzer Result Card (including discovered PDFs/Videos on HTML pages!)
         analyzed?.let { result ->
+            val hasFoundItems = result.isAvailable || result.pageResources.isNotEmpty()
             item {
                 Card(
                     shape = RoundedCornerShape(18.dp),
                     colors = CardDefaults.cardColors(
-                        containerColor = if (result.isAvailable) BrandSuccess.copy(alpha = 0.08f)
+                        containerColor = if (hasFoundItems) BrandSuccess.copy(alpha = 0.08f)
                         else BrandError.copy(alpha = 0.08f)
                     ),
                     border = BorderStroke(
                         1.dp,
-                        if (result.isAvailable) BrandSuccess.copy(alpha = 0.45f)
+                        if (hasFoundItems) BrandSuccess.copy(alpha = 0.45f)
                         else BrandError.copy(alpha = 0.45f)
                     )
                 ) {
@@ -249,14 +257,18 @@ fun HomeScreen(viewModel: MainViewModel) {
                         ) {
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Icon(
-                                    imageVector = if (result.isAvailable) Icons.Rounded.CheckCircle else Icons.Rounded.ErrorOutline,
+                                    imageVector = if (hasFoundItems) Icons.Rounded.CheckCircle else Icons.Rounded.ErrorOutline,
                                     contentDescription = null,
-                                    tint = if (result.isAvailable) BrandSuccess else BrandError
+                                    tint = if (hasFoundItems) BrandSuccess else BrandError
                                 )
                                 Text(
-                                    text = if (result.isAvailable) "Link Analysis: Available" else "Link Notice",
+                                    text = when {
+                                        result.isAvailable -> "Link Analysis: Available"
+                                        result.pageResources.isNotEmpty() -> "Found ${result.pageResources.size} File(s) on Page"
+                                        else -> "Link Notice"
+                                    },
                                     fontWeight = FontWeight.Bold,
-                                    color = if (result.isAvailable) BrandSuccess else BrandError
+                                    color = if (hasFoundItems) BrandSuccess else BrandError
                                 )
                             }
                             IconButton(onClick = { viewModel.clearAnalyzedLink() }, modifier = Modifier.size(28.dp)) {
@@ -264,17 +276,40 @@ fun HomeScreen(viewModel: MainViewModel) {
                             }
                         }
 
-                        if (!result.isError) {
+                        if (result.isAvailable) {
                             Text("File name: ${result.fileName}", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
                             Text("File type: ${result.extension} (${result.category.label})", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             Text("File size: ${UrlSecurity.formatBytes(result.contentLength)}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             Text(
-                                text = "Resumable: ${if (result.supportsResume) "Yes" else "Not reported by server"} • HTTP ${result.httpCode}",
+                                text = "Resumable: ${if (result.supportsResume) "Yes" else "Not reported"} • HTTP ${result.httpCode}",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
                         Text(result.statusMessage, style = MaterialTheme.typography.bodySmall)
+
+                        if (result.pageResources.isNotEmpty()) {
+                            HorizontalDivider()
+                            result.pageResources.take(6).forEach { res ->
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable {
+                                            viewModel.quickDownloadUrl(res.url, res.fileName, res.mimeType)
+                                        }
+                                        .padding(vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    FileTypeBadge(res.category, size = 36.dp)
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(res.fileName, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall)
+                                        Text(res.category.label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    }
+                                    Icon(Icons.Rounded.Download, contentDescription = "Download", tint = BrandPrimary)
+                                }
+                            }
+                        }
 
                         if (result.isAvailable) {
                             Button(
@@ -400,7 +435,7 @@ fun HomeScreen(viewModel: MainViewModel) {
                         Icon(Icons.Rounded.Download, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(34.dp))
                         Text("No downloads yet", fontWeight = FontWeight.SemiBold)
                         Text(
-                            "Paste a direct file URL above or browse in the Browser tab.",
+                            "Paste a Google, Drive, PDF, or video URL above, or browse in the Browser tab.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )

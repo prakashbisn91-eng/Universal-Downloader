@@ -6,6 +6,7 @@ import android.webkit.DownloadListener
 import android.webkit.URLUtil
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.compose.foundation.clickable
@@ -64,6 +65,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.universaldownloader.app.model.DetectedResource
+import com.universaldownloader.app.model.FileCategory
 import com.universaldownloader.app.security.UrlSecurity
 import com.universaldownloader.app.ui.components.FileTypeBadge
 import com.universaldownloader.app.ui.viewmodel.MainViewModel
@@ -218,39 +220,61 @@ fun BrowserScreen(viewModel: MainViewModel) {
                                     currentUrl = url
                                     addressText = url
                                     viewModel.recordHistory(currentTitle, url)
-                                    if (UrlSecurity.isDirectDownloadableUrl(url)) {
-                                        val fname = UrlSecurity.sanitizeFileName(url.substringBefore("?").substringAfterLast("/"))
+                                    val smart = UrlSecurity.normalizeSmartUrl(url)
+                                    if (UrlSecurity.isDirectDownloadableUrl(smart)) {
+                                        val fname = UrlSecurity.sanitizeFileName(smart.substringBefore("?").substringAfterLast("/"))
                                         val cat = UrlSecurity.categoryFrom(fname, "")
-                                        if (detectedResources.none { it.url == url }) {
-                                            detectedResources.add(0, DetectedResource(url, fname, cat, ""))
+                                        if (detectedResources.none { it.url == smart }) {
+                                            detectedResources.add(0, DetectedResource(smart, fname, cat, ""))
                                         }
                                     }
                                 }
                             }
 
+                            override fun shouldInterceptRequest(
+                                view: WebView?,
+                                request: WebResourceRequest?
+                            ): WebResourceResponse? {
+                                val reqUrl = request?.url?.toString()
+                                if (!reqUrl.isNullOrBlank() && UrlSecurity.isDirectDownloadableUrl(reqUrl)) {
+                                    val ext = UrlSecurity.extensionFromName(reqUrl)
+                                    val fname = UrlSecurity.sanitizeFileName(reqUrl.substringBefore("?").substringAfterLast("/"), ext)
+                                    val cat = UrlSecurity.categoryFrom(fname, "")
+                                    if (cat == FileCategory.PDF || cat == FileCategory.VIDEO || cat == FileCategory.AUDIO || cat == FileCategory.ARCHIVE) {
+                                        view?.post {
+                                            if (detectedResources.none { it.url == reqUrl }) {
+                                                detectedResources.add(0, DetectedResource(reqUrl, fname, cat, ""))
+                                            }
+                                        }
+                                    }
+                                }
+                                return super.shouldInterceptRequest(view, request)
+                            }
+
                             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                                 val nextUrl = request?.url?.toString() ?: return false
-                                if (UrlSecurity.isDirectDownloadableUrl(nextUrl)) {
-                                    val fname = UrlSecurity.sanitizeFileName(nextUrl.substringBefore("?").substringAfterLast("/"))
+                                val smart = UrlSecurity.normalizeSmartUrl(nextUrl)
+                                if (UrlSecurity.isDirectDownloadableUrl(smart)) {
+                                    val fname = UrlSecurity.sanitizeFileName(smart.substringBefore("?").substringAfterLast("/"))
                                     val cat = UrlSecurity.categoryFrom(fname, "")
-                                    if (detectedResources.none { it.url == nextUrl }) {
-                                        detectedResources.add(0, DetectedResource(nextUrl, fname, cat, ""))
+                                    if (detectedResources.none { it.url == smart }) {
+                                        detectedResources.add(0, DetectedResource(smart, fname, cat, ""))
                                     }
                                     viewModel.showToast("Downloadable file detected! Tap download icon above.")
-                                    return false
                                 }
                                 return false
                             }
                         }
 
                         setDownloadListener(DownloadListener { dlUrl, _, contentDisposition, mimeType, _ ->
-                            val guessed = URLUtil.guessFileName(dlUrl, contentDisposition, mimeType)
+                            val smart = UrlSecurity.normalizeSmartUrl(dlUrl)
+                            val guessed = URLUtil.guessFileName(smart, contentDisposition, mimeType)
                             val cat = UrlSecurity.categoryFrom(guessed, mimeType ?: "")
-                            val res = DetectedResource(dlUrl, guessed, cat, mimeType ?: "application/octet-stream")
-                            if (detectedResources.none { it.url == dlUrl }) {
+                            val res = DetectedResource(smart, guessed, cat, mimeType ?: "application/octet-stream")
+                            if (detectedResources.none { it.url == smart }) {
                                 detectedResources.add(0, res)
                             }
-                            viewModel.quickDownloadUrl(dlUrl, guessed, mimeType ?: "")
+                            viewModel.quickDownloadUrl(smart, guessed, mimeType ?: "")
                         })
 
                         loadUrl(initialUrl)
@@ -268,7 +292,7 @@ fun BrowserScreen(viewModel: MainViewModel) {
             text = {
                 if (detectedResources.isEmpty()) {
                     Text(
-                        "No direct downloadable files detected on this page yet. Navigate to a PDF, image, audio, archive, or authorized video link—or tap \"Analyze Current URL\" to check this page.",
+                        "No direct downloadable files detected on this page yet. Tap \"Scan Page for PDF/Video\" below to analyze the current URL.",
                         style = MaterialTheme.typography.bodySmall
                     )
                 } else {
@@ -302,7 +326,7 @@ fun BrowserScreen(viewModel: MainViewModel) {
                     showDetectedSheet = false
                     viewModel.handleIncomingSharedUrl(currentUrl)
                 }) {
-                    Text("Analyze Current URL")
+                    Text("Scan Page for PDF/Video")
                 }
             },
             dismissButton = {

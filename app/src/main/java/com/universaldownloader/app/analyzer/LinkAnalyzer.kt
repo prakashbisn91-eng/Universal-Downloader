@@ -1,10 +1,12 @@
 package com.universaldownloader.app.analyzer
 
 import com.universaldownloader.app.model.AnalyzedLink
+import com.universaldownloader.app.model.DetectedResource
 import com.universaldownloader.app.model.FileCategory
 import com.universaldownloader.app.security.UrlSecurity
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLDecoder
@@ -13,9 +15,9 @@ import java.util.Locale
 class LinkAnalyzer {
 
     companion object {
-        private const val MAX_REDIRECTS = 6
-        private const val TIMEOUT_MS = 12_000
-        private const val USER_AGENT = "UniversalDownloader/1.0 (Android)"
+        private const val MAX_REDIRECTS = 8
+        private const val TIMEOUT_MS = 14_000
+        private const val MAX_HTML_SCAN_BYTES = 256 * 1024
     }
 
     suspend fun analyze(rawUrl: String): AnalyzedLink = withContext(Dispatchers.IO) {
@@ -34,7 +36,7 @@ class LinkAnalyzer {
                     requestMethod = "HEAD"
                     connectTimeout = TIMEOUT_MS
                     readTimeout = TIMEOUT_MS
-                    setRequestProperty("User-Agent", USER_AGENT)
+                    setRequestProperty("User-Agent", UrlSecurity.BROWSER_USER_AGENT)
                     setRequestProperty("Accept", "*/*")
                 }
 
@@ -45,7 +47,6 @@ class LinkAnalyzer {
                     return@withContext fallbackGetProbe(rawUrl, currentUrl)
                 }
 
-                // Safe manual redirect following with SSRF re-validation
                 if (code in 300..399) {
                     val location = conn.getHeaderField("Location")
                     conn.disconnect()
@@ -62,21 +63,22 @@ class LinkAnalyzer {
                     continue
                 }
 
-                if (code == HttpURLConnection.HTTP_BAD_METHOD || code == HttpURLConnection.HTTP_NOT_IMPLEMENTED) {
+                // Many servers reject HEAD (403/405/501) even when GET works fine
+                if (code == 403 || code == 405 || code == 501) {
                     conn.disconnect()
                     return@withContext fallbackGetProbe(rawUrl, currentUrl)
                 }
 
-                if (code == HttpURLConnection.HTTP_UNAUTHORIZED || code == HttpURLConnection.HTTP_FORBIDDEN) {
+                if (code == 401) {
                     conn.disconnect()
                     return@withContext errorResult(
                         rawUrl,
-                        "Access restricted (HTTP $code). This file may require login, permission, or be protected.",
+                        "Access restricted (HTTP 401). This file requires login or permission.",
                         code
                     )
                 }
 
-                if (code == HttpURLConnection.HTTP_NOT_FOUND) {
+                if (code == 404) {
                     conn.disconnect()
                     return@withContext errorResult(rawUrl, "File not found on server (HTTP 404).", code)
                 }
@@ -86,8 +88,25 @@ class LinkAnalyzer {
                     return@withContext errorResult(rawUrl, "Server returned error HTTP $code.", code)
                 }
 
+                val rawMime = conn.contentType?.substringBefore(";")?.trim()?.lowercase(Locale.US)
+                    ?: "application/octet-stream"
                 val result = buildResultFromConnection(rawUrl, currentUrl, code, conn)
                 conn.disconnect()
+
+                // If server returned HTML webpage, scan it for direct PDF/Video/Audio/Archive links!
+                if (rawMime.contains("text/html") && !result.isAvailable) {
+                    val found = scanHtmlForDownloadableResources(currentUrl)
+                    val msg = if (found.isNotEmpty()) {
+                        "Found ${found.size} downloadable file(s) on this webpage. Tap any file below to download."
+                    } else {
+                        "Webpage detected (HTML) with no direct public PDF/video links. Note: DRM streaming sites (e.g. YouTube/OTT) cannot be downloaded directly."
+                    }
+                    return@withContext result.copy(
+                        statusMessage = msg,
+                        pageResources = found
+                    )
+                }
+
                 return@withContext result
             }
 
@@ -108,19 +127,103 @@ class LinkAnalyzer {
                 requestMethod = "GET"
                 connectTimeout = TIMEOUT_MS
                 readTimeout = TIMEOUT_MS
-                setRequestProperty("User-Agent", USER_AGENT)
+                setRequestProperty("User-Agent", UrlSecurity.BROWSER_USER_AGENT)
+                setRequestProperty("Accept", "*/*")
                 setRequestProperty("Range", "bytes=0-0")
             }
             val code = conn.responseCode
+            val finalUrl = conn.url.toString()
+            val rawMime = conn.contentType?.substringBefore(";")?.trim()?.lowercase(Locale.US)
+                ?: "application/octet-stream"
+
             val result = if (code in 200..299 || code == 206) {
-                buildResultFromConnection(originalUrl, conn.url.toString(), code, conn)
+                buildResultFromConnection(originalUrl, finalUrl, code, conn)
             } else {
-                errorResult(originalUrl, "Server refused access (HTTP $code).", code)
+                errorResult(originalUrl, "Access restricted or server refused (HTTP $code).", code)
             }
             conn.disconnect()
+
+            if (!result.isError && rawMime.contains("text/html") && !result.isAvailable) {
+                val found = scanHtmlForDownloadableResources(finalUrl)
+                val msg = if (found.isNotEmpty()) {
+                    "Found ${found.size} downloadable file(s) on this webpage. Tap any file below to download."
+                } else {
+                    "Webpage detected (HTML) with no direct public PDF/video links. Open it in the Browser tab or check if the site is DRM-protected."
+                }
+                return result.copy(statusMessage = msg, pageResources = found)
+            }
             result
         } catch (e: Exception) {
             errorResult(originalUrl, e.localizedMessage ?: "Unable to connect to server.", 0)
+        }
+    }
+
+    private fun scanHtmlForDownloadableResources(pageUrl: String): List<DetectedResource> {
+        val found = linkedMapOf<String, DetectedResource>()
+        var conn: HttpURLConnection? = null
+        try {
+            conn = (URL(pageUrl).openConnection() as HttpURLConnection).apply {
+                instanceFollowRedirects = true
+                requestMethod = "GET"
+                connectTimeout = TIMEOUT_MS
+                readTimeout = TIMEOUT_MS
+                setRequestProperty("User-Agent", UrlSecurity.BROWSER_USER_AGENT)
+                setRequestProperty("Accept", "text/html,application/xhtml+xml,*/*")
+            }
+            if (conn.responseCode !in 200..299) return emptyList()
+
+            val baos = ByteArrayOutputStream()
+            val buf = ByteArray(8192)
+            var total = 0
+            conn.inputStream.use { input ->
+                while (total < MAX_HTML_SCAN_BYTES) {
+                    val r = input.read(buf)
+                    if (r == -1) break
+                    baos.write(buf, 0, r)
+                    total += r
+                }
+            }
+            val html = baos.toString("UTF-8")
+            val baseUrl = conn.url
+
+            // Scan href="..." and src="..." for direct PDFs, Videos, Audio, Archives, Docs
+            val attrRegex = Regex("""(?:href|src)\s*=\s*["']([^"'#\s]+)["']""", RegexOption.IGNORE_CASE)
+            for (m in attrRegex.findAll(html)) {
+                val rawLink = m.groupValues[1].replace("&amp;", "&").trim()
+                if (rawLink.startsWith("javascript:", true) || rawLink.startsWith("mailto:", true) || rawLink.startsWith("data:", true)) {
+                    continue
+                }
+                val absUrl = runCatching { URL(baseUrl, rawLink).toString() }.getOrNull() ?: continue
+                if (!UrlSecurity.isDirectDownloadableUrl(absUrl)) continue
+                val ext = UrlSecurity.extensionFromName(absUrl)
+                // Prioritize PDFs, Videos, Audio, Archives, Docs (skip tiny UI icons/svgs)
+                if (ext in setOf("svg", "ico")) continue
+                val cleanName = UrlSecurity.sanitizeFileName(absUrl.substringBefore("?").substringAfterLast("/"), ext)
+                val cat = UrlSecurity.categoryFrom(cleanName, "")
+                if (cat == FileCategory.IMAGE && (cleanName.contains("logo", true) || cleanName.contains("icon", true))) {
+                    continue
+                }
+                if (!found.containsKey(absUrl)) {
+                    found[absUrl] = DetectedResource(absUrl, cleanName, cat, "")
+                }
+                if (found.size >= 15) break
+            }
+        } catch (_: Exception) {
+            // Best-effort public HTML scan
+        } finally {
+            conn?.disconnect()
+        }
+        // Sort so PDFs & Videos appear first!
+        return found.values.sortedBy {
+            when (it.category) {
+                FileCategory.PDF -> 0
+                FileCategory.VIDEO -> 1
+                FileCategory.AUDIO -> 2
+                FileCategory.DOCUMENT -> 3
+                FileCategory.ARCHIVE -> 4
+                FileCategory.IMAGE -> 5
+                FileCategory.OTHER -> 6
+            }
         }
     }
 
@@ -141,9 +244,9 @@ class LinkAnalyzer {
         val ext = UrlSecurity.extensionFromName(fileName)
         val category = UrlSecurity.categoryFrom(fileName, rawMime)
 
-        val isHtmlPage = rawMime.contains("text/html") && !UrlSecurity.isDirectDownloadableUrl(finalUrl)
+        val isHtmlPage = rawMime.contains("text/html") && !UrlSecurity.isDirectDownloadableUrl(finalUrl) && disposition.isNullOrBlank()
         val statusMsg = if (isHtmlPage) {
-            "Webpage detected (HTML). Open it in Browser tab to find direct downloadable files."
+            "Webpage detected (HTML). Scanning for downloadable files..."
         } else {
             "Available"
         }

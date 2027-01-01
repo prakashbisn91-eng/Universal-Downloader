@@ -21,6 +21,18 @@ class UrlSecurityTest {
     }
 
     @Test
+    fun unwrapsGoogleSearchAndGoogleDriveLinks() {
+        val gSearch = "https://www.google.com/url?sa=t&url=https%3A%2F%2Fncert.nic.in%2Fbook.pdf&ved=123"
+        assertEquals("https://ncert.nic.in/book.pdf", UrlSecurity.normalizeSmartUrl(gSearch))
+
+        val gDrive = "https://drive.google.com/file/d/1AbCdEfGhIjKlMnOpQrStUvWxYz/view?usp=sharing"
+        assertEquals(
+            "https://drive.google.com/uc?export=download&id=1AbCdEfGhIjKlMnOpQrStUvWxYz",
+            UrlSecurity.normalizeSmartUrl(gDrive)
+        )
+    }
+
+    @Test
     fun acceptsValidPublicUrls() {
         val ok = UrlSecurity.validateUrl("https://example.com/files/report.pdf")
         assertTrue(ok.isValid)

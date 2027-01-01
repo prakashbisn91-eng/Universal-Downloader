@@ -20,6 +20,8 @@ import java.io.File
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.net.URLDecoder
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
 class DownloadEngine(private val context: Context) {
@@ -106,33 +108,29 @@ class DownloadEngine(private val context: Context) {
             )
         }
 
-        val targetFile = if (item.localPath.isNotBlank()) {
-            File(item.localPath)
-        } else {
-            getUniqueTargetFile(item.category, item.fileName, autoRename)
-        }
-        val tempFile = File("${targetFile.absolutePath}.part")
-        val existingBytes = if (tempFile.exists() && item.supportsResume) tempFile.length() else 0L
-
         var current = item.copy(
+            url = check.normalizedUrl,
             status = DownloadStatus.DOWNLOADING,
-            localPath = targetFile.absolutePath,
-            downloadedBytes = existingBytes,
             errorMessage = ""
         )
         onUpdate(current)
 
         var conn: HttpURLConnection? = null
+        var tempFile: File? = null
         try {
             var requestUrl = check.normalizedUrl
             var redirects = 0
-            while (redirects < 6) {
+            val existingPart = if (item.localPath.isNotBlank()) File("${item.localPath}.part") else null
+            val existingBytes = if (existingPart != null && existingPart.exists() && item.supportsResume) existingPart.length() else 0L
+
+            while (redirects < 8) {
                 conn = (URL(requestUrl).openConnection() as HttpURLConnection).apply {
                     instanceFollowRedirects = false
                     requestMethod = "GET"
                     connectTimeout = 15_000
-                    readTimeout = 20_000
-                    setRequestProperty("User-Agent", "UniversalDownloader/1.0 (Android)")
+                    readTimeout = 25_000
+                    setRequestProperty("User-Agent", UrlSecurity.BROWSER_USER_AGENT)
+                    setRequestProperty("Accept", "*/*")
                     if (existingBytes > 0L) {
                         setRequestProperty("Range", "bytes=$existingBytes-")
                     }
@@ -156,7 +154,7 @@ class DownloadEngine(private val context: Context) {
             val code = activeConn.responseCode
             if (code !in 200..299 && code != 206) {
                 val msg = when (code) {
-                    401, 403 -> "Access denied (HTTP $code). File may be private or require authentication."
+                    401, 403 -> "Access denied (HTTP $code). File may require login or be protected."
                     404 -> "File not found (HTTP 404)."
                     else -> "Server error (HTTP $code)."
                 }
@@ -167,7 +165,30 @@ class DownloadEngine(private val context: Context) {
                 )
             }
 
-            val append = (code == 206 && existingBytes > 0L)
+            val responseMime = activeConn.contentType?.substringBefore(";")?.trim()?.lowercase(Locale.US)
+                ?: current.mimeType
+            val disposition = activeConn.getHeaderField("Content-Disposition")
+
+            // If server returned an HTML webpage instead of a real file, notify clearly!
+            if (responseMime.contains("text/html") && disposition.isNullOrBlank() && !UrlSecurity.isDirectDownloadableUrl(requestUrl)) {
+                return@withContext current.copy(
+                    status = DownloadStatus.FAILED,
+                    speedBytesPerSec = 0L,
+                    errorMessage = "Link points to a webpage (HTML), not a direct file. Tap 'Analyze' on Home to scan for PDF/Video links on that page."
+                )
+            }
+
+            // Refine filename and category using server headers (crucial for Google Drive / redirect links!)
+            val refinedName = resolveHeaderFileName(disposition, requestUrl, responseMime, current.fileName)
+            val refinedCategory = UrlSecurity.categoryFrom(refinedName, responseMime)
+            val targetFile = if (current.localPath.isNotBlank() && File(current.localPath).name == refinedName) {
+                File(current.localPath)
+            } else {
+                getUniqueTargetFile(refinedCategory, refinedName, autoRename)
+            }
+            tempFile = File("${targetFile.absolutePath}.part")
+
+            val append = (code == 206 && existingBytes > 0L && tempFile.exists())
             val totalLength = when {
                 append -> existingBytes + activeConn.contentLengthLong.coerceAtLeast(0L)
                 activeConn.contentLengthLong > 0L -> activeConn.contentLengthLong
@@ -176,6 +197,10 @@ class DownloadEngine(private val context: Context) {
             val acceptsResume = (activeConn.getHeaderField("Accept-Ranges")?.contains("bytes", true) == true) || code == 206
 
             current = current.copy(
+                fileName = targetFile.name,
+                category = refinedCategory,
+                mimeType = responseMime.ifBlank { current.mimeType },
+                localPath = targetFile.absolutePath,
                 totalBytes = totalLength,
                 supportsResume = acceptsResume,
                 downloadedBytes = if (append) existingBytes else 0L
@@ -244,7 +269,7 @@ class DownloadEngine(private val context: Context) {
                 errorMessage = ""
             )
         } catch (_: CancellationException) {
-            tempFile.delete()
+            tempFile?.delete()
             current.copy(
                 status = DownloadStatus.CANCELLED,
                 speedBytesPerSec = 0L
@@ -260,6 +285,27 @@ class DownloadEngine(private val context: Context) {
             activeJobs.remove(item.id)
             clearFlags(item.id)
         }
+    }
+
+    private fun resolveHeaderFileName(disposition: String?, url: String, mime: String, fallback: String): String {
+        val ext = UrlSecurity.defaultExtForMime(mime)
+        if (!disposition.isNullOrBlank()) {
+            val utf8Match = Regex("""filename\*\s*=\s*UTF-8''([^;]+)""", RegexOption.IGNORE_CASE)
+                .find(disposition)?.groupValues?.get(1)
+            if (!utf8Match.isNullOrBlank()) {
+                val decoded = runCatching { URLDecoder.decode(utf8Match, "UTF-8") }.getOrDefault(utf8Match)
+                return UrlSecurity.sanitizeFileName(decoded, ext)
+            }
+            val plainMatch = Regex("""filename\s*=\s*"?([^";]+)"?""", RegexOption.IGNORE_CASE)
+                .find(disposition)?.groupValues?.get(1)
+            if (!plainMatch.isNullOrBlank()) {
+                return UrlSecurity.sanitizeFileName(plainMatch, ext)
+            }
+        }
+        val currentExt = UrlSecurity.extensionFromName(fallback)
+        if (currentExt.isNotBlank()) return UrlSecurity.sanitizeFileName(fallback, ext)
+        val fromPath = runCatching { URL(url).path.substringAfterLast("/") }.getOrDefault(fallback)
+        return UrlSecurity.sanitizeFileName(fromPath.ifBlank { fallback }, ext)
     }
 
     fun openFile(file: File): Boolean {

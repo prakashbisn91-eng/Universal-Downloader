@@ -83,6 +83,13 @@ data class DownloadItem(
         } else -1L
 }
 
+data class DetectedResource(
+    val url: String,
+    val fileName: String,
+    val category: FileCategory,
+    val mimeType: String
+)
+
 data class AnalyzedLink(
     val originalUrl: String,
     val finalUrl: String,
@@ -95,7 +102,8 @@ data class AnalyzedLink(
     val supportsResume: Boolean,
     val isAvailable: Boolean,
     val statusMessage: String,
-    val isError: Boolean = false
+    val isError: Boolean = false,
+    val pageResources: List<DetectedResource> = emptyList()
 )
 
 data class BookmarkItem(
@@ -110,13 +118,6 @@ data class HistoryItem(
     val title: String,
     val url: String,
     val visitedAt: Long = System.currentTimeMillis()
-)
-
-data class DetectedResource(
-    val url: String,
-    val fileName: String,
-    val category: FileCategory,
-    val mimeType: String
 )
 
 @Serializable
