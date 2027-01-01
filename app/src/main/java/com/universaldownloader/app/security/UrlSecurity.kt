@@ -119,8 +119,6 @@ object UrlSecurity {
         val base = rawName
             .substringAfterLast("/")
             .substringAfterLast("\\")
-            .substringBefore("?")
-            .substringBefore("#")
             .replace(Regex("""[<>:"/\\|?*\x00-\x1F]"""), "_")
             .replace(Regex("""\.{2,}"""), ".")
             .trim(' ', '.', '_')

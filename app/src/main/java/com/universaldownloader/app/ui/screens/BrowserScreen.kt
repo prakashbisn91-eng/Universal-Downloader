@@ -18,17 +18,16 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.ArrowBack
-import androidx.compose.material.icons.rounded.ArrowForward
 import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material.icons.rounded.BookmarkBorder
+import androidx.compose.material.icons.rounded.ChevronLeft
+import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Home
@@ -37,6 +36,7 @@ import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -69,6 +69,7 @@ import com.universaldownloader.app.ui.components.FileTypeBadge
 import com.universaldownloader.app.ui.viewmodel.MainViewModel
 import java.net.URLEncoder
 
+@OptIn(ExperimentalMaterial3Api::class)
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
 fun BrowserScreen(viewModel: MainViewModel) {
@@ -158,10 +159,10 @@ fun BrowserScreen(viewModel: MainViewModel) {
                     horizontalArrangement = Arrangement.SpaceEvenly
                 ) {
                     IconButton(onClick = { if (webViewRef?.canGoBack() == true) webViewRef?.goBack() }) {
-                        Icon(Icons.Rounded.ArrowBack, contentDescription = "Back")
+                        Icon(Icons.Rounded.ChevronLeft, contentDescription = "Back")
                     }
                     IconButton(onClick = { if (webViewRef?.canGoForward() == true) webViewRef?.goForward() }) {
-                        Icon(Icons.Rounded.ArrowForward, contentDescription = "Forward")
+                        Icon(Icons.Rounded.ChevronRight, contentDescription = "Forward")
                     }
                     IconButton(onClick = { webViewRef?.reload() }) {
                         Icon(Icons.Rounded.Refresh, contentDescription = "Refresh")
@@ -218,7 +219,7 @@ fun BrowserScreen(viewModel: MainViewModel) {
                                     addressText = url
                                     viewModel.recordHistory(currentTitle, url)
                                     if (UrlSecurity.isDirectDownloadableUrl(url)) {
-                                        val fname = UrlSecurity.sanitizeFileName(url.substringAfterLast("/"))
+                                        val fname = UrlSecurity.sanitizeFileName(url.substringBefore("?").substringAfterLast("/"))
                                         val cat = UrlSecurity.categoryFrom(fname, "")
                                         if (detectedResources.none { it.url == url }) {
                                             detectedResources.add(0, DetectedResource(url, fname, cat, ""))
@@ -230,7 +231,7 @@ fun BrowserScreen(viewModel: MainViewModel) {
                             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                                 val nextUrl = request?.url?.toString() ?: return false
                                 if (UrlSecurity.isDirectDownloadableUrl(nextUrl)) {
-                                    val fname = UrlSecurity.sanitizeFileName(nextUrl.substringAfterLast("/"))
+                                    val fname = UrlSecurity.sanitizeFileName(nextUrl.substringBefore("?").substringAfterLast("/"))
                                     val cat = UrlSecurity.categoryFrom(fname, "")
                                     if (detectedResources.none { it.url == nextUrl }) {
                                         detectedResources.add(0, DetectedResource(nextUrl, fname, cat, ""))
@@ -267,7 +268,7 @@ fun BrowserScreen(viewModel: MainViewModel) {
             text = {
                 if (detectedResources.isEmpty()) {
                     Text(
-                        "No direct downloadable files detected on this page yet. Navigate to a PDF, image, audio, archive, or authorized video link—or tap \"Analyze Current Page\" to check its URL.",
+                        "No direct downloadable files detected on this page yet. Navigate to a PDF, image, audio, archive, or authorized video link—or tap \"Analyze Current URL\" to check this page.",
                         style = MaterialTheme.typography.bodySmall
                     )
                 } else {
